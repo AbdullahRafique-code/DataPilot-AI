@@ -15,3 +15,5 @@ uploads/
 *.tsv
 *.xls
 *.xlsx
+evaluation/*.json
+evaluation/results/
