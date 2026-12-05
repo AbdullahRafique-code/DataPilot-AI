@@ -1,0 +1,22 @@
+[server]
+address = "127.0.0.1"
+headless = true
+maxUploadSize = 32
+
+[browser]
+serverAddress = "127.0.0.1"
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"
+showSidebarNavigation = false
+
+[theme]
+base = "light"
+primaryColor = "#165F5A"
+backgroundColor = "#FCFDFD"
+secondaryBackgroundColor = "#EDF3F5"
+textColor = "#192B33"
+# These names use the font files bundled with Streamlit.
+font = "sans-serif"
+codeFont = "monospace"
