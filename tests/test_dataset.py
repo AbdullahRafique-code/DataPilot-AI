@@ -1,6 +1,8 @@
 from datetime import datetime
 from io import BytesIO
 import json
+from math import sqrt
+from sys import float_info
 from zipfile import ZipFile
 
 from openpyxl import Workbook
@@ -210,3 +212,64 @@ def test_profile_excludes_non_finite_numeric_values_without_leaking_raw_text():
     assert "confidential-item" not in json.dumps(profile, allow_nan=False)
     with pytest.raises(ValueError, match="Unknown column"):
         dataset.column_stats_data(frame, "Missing")
+
+
+def test_column_statistics_preserve_large_nullable_integer_centers_and_spread():
+    maximum = 2**63 - 1
+    raw = f"Amount\n{maximum - 2}\n\n{maximum - 1}\n{maximum}\n".encode()
+    frame = dataset.load_dataset(raw, "large.csv")
+
+    stats, notes = dataset.column_stats_data(frame, "Amount")
+
+    assert str(frame["Amount"].dtype) == "Int64"
+    assert (stats["min"], stats["max"], stats["missing"]) == (maximum - 2, maximum, 1)
+    assert stats["mean"] == stats["median"] == maximum - 1
+    assert isinstance(stats["mean"], int) and isinstance(stats["median"], int)
+    assert stats["std"] == 1.0
+    assert not notes
+    assert json.loads(json.dumps(stats, allow_nan=False))["median"] == maximum - 1
+
+
+def test_column_statistics_preserve_exact_even_integer_and_cancelling_mean():
+    base = 2**62
+    frame = pd.DataFrame({"even": pd.Series([base + 1, base + 3, None], dtype="Int64"),
+                          "cancelled": pd.Series([base, 1, -base], dtype="Int64")})
+
+    even, _ = dataset.column_stats_data(frame, "even")
+    cancelled, _ = dataset.column_stats_data(frame, "cancelled")
+
+    assert even["mean"] == even["median"] == base + 2
+    assert even["std"] == sqrt(2)
+    assert cancelled["mean"] == 1 / 3
+    assert cancelled["median"] == 1
+
+
+@pytest.mark.parametrize(("values", "expected_mean", "expected_median", "expected_std"), [
+    ([1e16, 1.0, -1e16], 1 / 3, 1.0, 1e16),
+    ([1e308, 1e308], 1e308, 1e308, 0.0),
+    ([-1e308, 1e308], 0.0, 0.0, sqrt(2) * 1e308),
+    ([1e-300, 2e-300], 1.5e-300, 1.5e-300, 1e-300 / sqrt(2)),
+    ([1e16, 1e16 + 2], 1e16, 1e16, sqrt(2)),
+])
+def test_column_statistics_avoid_float_cancellation_overflow_and_underflow(
+        values, expected_mean, expected_median, expected_std):
+    frame = pd.DataFrame({"amount": pd.Series(values, dtype="Float64")})
+
+    stats, notes = dataset.column_stats_data(frame, "amount")
+
+    assert stats["mean"] == expected_mean
+    assert stats["median"] == expected_median
+    assert stats["std"] == pytest.approx(expected_std, rel=1e-15, abs=0)
+    assert not notes
+    json.dumps(stats, allow_nan=False)
+
+
+def test_column_statistics_only_warn_when_float_sample_std_is_outside_range():
+    frame = pd.DataFrame({"amount": [-float_info.max, float_info.max]})
+
+    stats, notes = dataset.column_stats_data(frame, "amount")
+
+    assert stats["mean"] == stats["median"] == 0.0
+    assert stats["std"] is None
+    assert notes == ["A numeric statistic exceeded the supported floating-point range."]
+    json.dumps(stats, allow_nan=False)
