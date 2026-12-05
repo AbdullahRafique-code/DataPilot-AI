@@ -57,6 +57,8 @@ def corpus(tmp_path, monkeypatch):
     monkeypatch.setattr(benchmark, "OllamaProvider", local)
     monkeypatch.setattr(benchmark, "DeepSeekProvider", deepseek)
     monkeypatch.setattr(benchmark, "_ollama_digest", lambda model: "recorded-tag-digest")
+    monkeypatch.setattr(benchmark, "verify_model", lambda *args, **kwargs: pytest.fail("Unexpected model verification"))
+    monkeypatch.setattr(benchmark, "request_json", lambda *args, **kwargs: pytest.fail("Unexpected Ollama request"))
     monkeypatch.setattr(benchmark, "run_agent", agent)
     monkeypatch.setattr(benchmark, "score", lambda case, reference, result: {"numerical_correct": True})
 
@@ -108,6 +110,8 @@ def test_heldout_requires_current_digest_and_runs_heldout_only(corpus, tmp_path,
     assert result["development"] is False
     assert result["results"][0]["reviewed_by"] == "Offline fixture reviewer"
     assert result["model"]["digest"] == "recorded-tag-digest"
+    assert result["local_warmup"]["status"] == "not_requested"
+    assert result["local_warmup"]["cold_baseline_eligible"] is True
 
 
 def test_cloud_requires_consent_and_uses_the_same_aggregate_policy(corpus, tmp_path):
@@ -120,6 +124,67 @@ def test_cloud_requires_consent_and_uses_the_same_aggregate_policy(corpus, tmp_p
     assert all(options["aggregate_only"] is True and options["history"] == () for _, options in corpus.requests)
     assert read(output)["settings"]["aggregate_only"] is True
     assert read(output)["model"]["effective_tag"] == "test-model"
+
+
+def test_warm_local_validates_and_loads_before_question_timing(corpus, tmp_path, monkeypatch):
+    output = tmp_path / "warmed.json"
+    verified = []
+
+    def verify(model, *, timeout):
+        verified.append((model, timeout))
+
+    def load(path, payload, *, timeout):
+        assert verified == [("test-local-tag", 1_200)]
+        assert path == "/api/chat"
+        assert payload == {"model": "test-local-tag", "messages": [], "stream": False,
+                           "keep_alive": "15m", "options": {"num_ctx": 4096}}
+        assert 0 < timeout <= 1_200
+        assert not corpus.requests
+        assert read(output)["local_warmup"]["status"] == "running"
+        return {"done": True, "done_reason": "load"}
+
+    monkeypatch.setattr(benchmark, "verify_model", verify)
+    monkeypatch.setattr(benchmark, "request_json", load)
+    assert run(corpus, output, "--development", "--warm-local", "--model", "test-local-tag") == 0
+
+    warmup = read(output)["local_warmup"]
+    assert warmup["status"] == "completed"
+    assert warmup["elapsed_ms"] >= 0
+    assert warmup["timeout_seconds"] == 1_200
+    assert warmup["cold_baseline_eligible"] is False
+    assert warmup["error"] is None
+    assert len(corpus.requests) == 2
+    assert all(settings["timeout"] == 600 for _, settings in corpus.requests)
+
+
+@pytest.mark.parametrize("load_failure", [RuntimeError("model failed to load"), {"done": False}])
+def test_failed_warm_local_checkpoints_an_error_without_questions(corpus, tmp_path, monkeypatch, load_failure):
+    output = tmp_path / "failed-warmup.json"
+
+    def load(*args, **kwargs):
+        if isinstance(load_failure, Exception):
+            raise load_failure
+        return load_failure
+
+    monkeypatch.setattr(benchmark, "verify_model", lambda model, timeout: None)
+    monkeypatch.setattr(benchmark, "request_json", load)
+    assert run(corpus, output, "--development", "--warm-local") == 1
+
+    report = read(output)
+    assert report["status"] == "failed"
+    assert "Ollama warm-up failed" in report["error"]
+    assert report["local_warmup"]["status"] == "failed"
+    assert report["local_warmup"]["error"]
+    assert report["local_warmup"]["elapsed_ms"] >= 0
+    assert report["current_question_id"] is None
+    assert not report["results"] and not corpus.requests
+
+
+def test_cloud_rejects_local_warmup_before_dispatch(corpus, tmp_path, capsys):
+    output = tmp_path / "cloud-warmup.json"
+    assert run(corpus, output, "--development", "--allow-cloud", "--warm-local", provider="deepseek") == 1
+    assert "--warm-local is available for Ollama" in capsys.readouterr().err
+    assert not corpus.constructors and not corpus.requests and not output.exists()
 
 
 def test_interrupted_run_preserves_prior_results_and_never_overwrites(corpus, tmp_path, monkeypatch):

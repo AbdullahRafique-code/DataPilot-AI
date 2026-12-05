@@ -36,6 +36,7 @@ def test_local_provider_uses_numeric_loopback_despite_proxy_environment(monkeypa
             pass
 
     getaddrinfo = socket.getaddrinfo
+    connect = socket.socket.connect
     with TCPServer(("127.0.0.1", 0), Handler) as server:
         port = server.server_address[1]
 
@@ -48,10 +49,15 @@ def test_local_provider_uses_numeric_loopback_despite_proxy_environment(monkeypa
             lookups.append((host, service))
             return getaddrinfo(host, service, family, type, proto, flags | socket.AI_NUMERICHOST)
 
+        def connect_locally(sock, address):
+            assert address == ("127.0.0.1", port)
+            return connect(sock, address)
+
         monkeypatch.setenv("HTTP_PROXY", "http://offline-check.invalid:8080")
         monkeypatch.setenv("NO_PROXY", "")
         monkeypatch.setattr(ollama_local.http.client, "HTTPConnection", test_connection)
         monkeypatch.setattr(socket, "getaddrinfo", loopback_only)
+        monkeypatch.setattr(socket.socket, "connect", connect_locally)
         serving = Thread(target=server.serve_forever, daemon=True)
         serving.start()
         try:

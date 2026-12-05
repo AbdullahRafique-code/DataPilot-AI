@@ -17,7 +17,7 @@ from time import perf_counter
 
 from datapilot.agent import MAX_CALLS_PER_ROUND, MAX_ROUNDS, MAX_TIMEOUT, run_agent
 from datapilot.deepseek import DeepSeekProvider
-from datapilot.ollama_local import DEFAULT_MODEL, request_json
+from datapilot.ollama_local import DEFAULT_MODEL, request_json, verify_model
 from datapilot.providers import OllamaProvider
 
 from .cases import CASES, reference
@@ -26,6 +26,7 @@ from .scoring import score
 
 
 FORMAT_VERSION = 1
+LOCAL_WARM_TIMEOUT = 1_200
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_MODULES = (
     "evaluation/benchmark.py", "evaluation/cases.py", "evaluation/datasets.py", "evaluation/scoring.py",
@@ -200,6 +201,33 @@ def _safe_error(exc, cloud):
     return type(exc).__name__ if cloud else f"{type(exc).__name__} {str(exc)[:300]}".strip()
 
 
+def _warm_local(model, settings, result):
+    started = perf_counter()
+    try:
+        verify_model(model, timeout=LOCAL_WARM_TIMEOUT)
+        remaining = LOCAL_WARM_TIMEOUT - (perf_counter() - started)
+        if remaining <= 0:
+            raise TimeoutError("Ollama warm-up exceeded its time limit.")
+        reply = request_json("/api/chat", {
+            "model": model, "messages": [], "stream": False, "keep_alive": settings["keep_alive"],
+            "options": {"num_ctx": settings["context_tokens"]},
+        }, timeout=remaining)
+        if perf_counter() - started >= LOCAL_WARM_TIMEOUT:
+            raise TimeoutError("Ollama warm-up exceeded its time limit.")
+        if reply.get("done") is not True:
+            raise RuntimeError("Ollama did not confirm that the model loaded.")
+    except KeyboardInterrupt:
+        result.update(status="interrupted", error="Ollama warm-up was interrupted.")
+        raise
+    except Exception as exc:
+        result.update(status="failed", error=_safe_error(exc, cloud=False))
+        raise RuntimeError(f"Ollama warm-up failed. {result['error']}") from exc
+    else:
+        result["status"] = "completed"
+    finally:
+        result["elapsed_ms"] = round((perf_counter() - started) * 1_000)
+
+
 def _evaluate(item, frame, provider):
     started = perf_counter()
     started_at = _timestamp()
@@ -230,6 +258,8 @@ def _run(args):
     cloud = args.provider == "deepseek"
     if args.development and args.split != "dev":
         raise ValueError("Development mode is available for the dev split only.")
+    if cloud and args.warm_local:
+        raise ValueError("--warm-local is available for Ollama runs only.")
     if cloud and not args.allow_cloud:
         raise ValueError("DeepSeek requires --allow-cloud to send questions, column names, and aggregates off this computer.")
     if args.output.exists():
@@ -245,11 +275,19 @@ def _run(args):
     items, frames = _freeze(cases, args.review.parent / location)
     _check_reviews(items, review, args.development)
     model_tag = args.model if cloud else args.model or DEFAULT_MODEL
+    warmup = None if cloud else {
+        "status": "pending" if args.warm_local else "not_requested", "elapsed_ms": None, "error": None,
+        "timeout_seconds": LOCAL_WARM_TIMEOUT if args.warm_local else None,
+        "cold_baseline_eligible": not args.warm_local,
+        "timing_policy": ("Warm-up is measured separately from question latency." if args.warm_local else
+                          "Any initial model load contributes to question latency. Model residency can vary."),
+    }
     report = {
         "artifact": "benchmark_results", "format_version": FORMAT_VERSION, "started_at": _timestamp(),
         "finished_at": None, "status": "running", "split": args.split, "development": args.development,
         "provider": args.provider, "cloud_consent": cloud and args.allow_cloud,
         "model": {"requested_tag": model_tag, "effective_tag": None, "digest": None},
+        "local_warmup": warmup,
         "settings": _settings(args.provider), "code": _code_info(), "review_sha256": review_hash,
         "planned": [{"id": item["case"]["id"], "dataset": item["case"]["dataset"], "case_digest": item["digest"],
                      "reviewed": item["reviewed_by"] is not None} for item in items],
@@ -262,6 +300,10 @@ def _run(args):
         report["model"]["effective_tag"] = provider.model
         if not cloud:
             report["model"]["digest"] = _ollama_digest(provider.model)
+        if args.warm_local:
+            warmup["status"] = "running"
+            _checkpoint(args.output, report)
+            _warm_local(provider.model, report["settings"], warmup)
         for item in items:
             case = item["case"]
             report["current_question_id"] = case["id"]
@@ -350,6 +392,8 @@ def _summary(args):
         "latency_ms": {"n": len(latencies), "mean": fmean(latencies) if latencies else None,
                        "median": median(latencies) if latencies else None},
     }
+    if "local_warmup" in report:
+        summary["local_warmup"] = report["local_warmup"]
     _dump(sys.stdout, summary)
     return 0
 
@@ -371,6 +415,7 @@ def main(argv=None):
     run.add_argument("--model", help="An installed Ollama tag or a supported DeepSeek model.")
     run.add_argument("--development", action="store_true", help="Allow unreviewed dev questions only.")
     run.add_argument("--allow-cloud", action="store_true", help="Consent to send questions, schema, and aggregates to DeepSeek.")
+    run.add_argument("--warm-local", action="store_true", help="Load the Ollama model before timing questions.")
     run.set_defaults(action=_run)
 
     summarize = commands.add_parser("summarize", help="Report scores and separately reviewed unsupported claims.")
