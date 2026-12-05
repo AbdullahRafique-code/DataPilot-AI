@@ -1,0 +1,4 @@
+# The benchmark records the exact source and artifact hashes across checkouts.
+*.py text eol=lf
+evaluation/*.json -text
+evaluation/results/*.json -text
